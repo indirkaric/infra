@@ -329,6 +329,8 @@ cmd_remove_service() { # name: destroys this project's stack in this environment
   say "terraform destroy $ENV/$name (ECS service, route, bucket, SSM secrets)"
   tf_run destroy "$name" -auto-approve
   rm -f "$ENV_DIR/services/$name.json"
+  say "terraform apply $ENV/platform (dashboard without $name)"
+  tf_run apply platform -auto-approve >/dev/null
   say "$name removed from '$ENV' (still in services.json and its ECR repository for other environments)"
   warn "a Postgres database of $name stays in RDS until the environment is destroyed"
 }
@@ -379,8 +381,10 @@ cmd_status() {
     --query 'services[].[serviceName,status,desiredCount,runningCount]' --output text 2>/dev/null || true
 }
 
-cmd_logs() { # svc [since]
-  local svc="${1:-}"; [[ -n "$svc" ]] || die "usage: logs <service|pre-token|api|ops> [10m]"
+cmd_logs() { # svc [since] [-f]
+  local svc="${1:-}"; [[ -n "$svc" ]] || die "usage: logs <service|pre-token|api|ops> [15m] [-f]"
+  local follow=(); [[ "${3:-}" == "-f" || "${2:-}" == "-f" ]] && follow=(--follow)
+  local since="${2:-15m}"; [[ "$since" == "-f" ]] && since=15m
   local group
   case "$svc" in
     pre-token) group="/aws/lambda/$PROJECT-$ENV-pre-token" ;;
@@ -388,7 +392,13 @@ cmd_logs() { # svc [since]
     ops|mongodb|db-init|sql) group="/$PROJECT/$ENV/ops" ;;
     *) group="/$PROJECT/$ENV/$svc" ;;
   esac
-  aws logs tail "$group" --since "${2:-15m}" --format short
+  aws logs tail "$group" --since "$since" --format short "${follow[@]}"
+}
+
+cmd_dashboard() {
+  tf_init platform
+  say "CloudWatch dashboard ($ENV)"; echo "    $(pout dashboard_url)"
+  say "Logs Insights (saved queries: $PROJECT-$ENV/...)"; echo "    $(pout logs_insights_url)"
 }
 
 cmd_outputs() { # [global|platform|<svc>]
@@ -470,7 +480,8 @@ Usage: [ENV=dev|prod|...] [AWS_PROFILE=indirkaric] ./infra.sh <command>     (ENV
   pause | resume                scale ENV to 0 and stop RDS / bring it back
   destroy [-y]                  delete ENV: every project stack, then platform (keeps ECR, state, DNS)
   status | outputs [stack]      ECS state / URLs, Cognito ids, buckets
-  logs <svc|pre-token|api|ops> [15m]
+  logs <svc|pre-token|api|ops> [15m] [-f]   CloudWatch logs in the terminal (-f follows)
+  dashboard                     CloudWatch dashboard + Logs Insights links of ENV
   sql <db> "<sql>"              run SQL in ENV's RDS from inside the VPC
   create-user <email> <first> <last> [group]   identity user + Cognito user
   token <email> <password>      access token for curl tests
@@ -494,6 +505,7 @@ case "$cmd" in
   status) cmd_status ;;
   logs) cmd_logs "$@" ;;
   outputs) cmd_outputs "$@" ;;
+  dashboard) cmd_dashboard ;;
   sql) cmd_sql "$@" ;;
   create-user) cmd_create_user "$@" ;;
   token) cmd_token "$@" ;;

@@ -56,6 +56,16 @@ infra/
 - State bucket `factory-tfstate-<account>`, S3 lockfile; local terraform dirs in `.tfdata/<env>/<stack>`.
 - Apply order: global -> platform -> projects (identity first). Destroy: projects -> platform.
 
+## Monitoring (CloudWatch, per environment)
+
+- Dashboard `factory-<env>` (platform stack, `monitoring.tf`): errors/warnings of all projects,
+  API Gateway count/4xx/5xx/latency + failing requests, pre-token Lambda, ECS CPU/memory per project,
+  RDS, and the latest log lines of each project. `./infra dashboard` prints the link.
+- Saved Logs Insights queries `factory-<env>/...`: errors, one request by correlation-id, api 4xx-5xx,
+  api latency by path, one per project.
+- Terminal: `./infra logs <svc|api|ops|pre-token> [15m] [-f]`.
+- Retention: `log_retention_days` in env.json (dev 7, prod 14). 3 dashboards per account are free.
+
 ## Commands (`./infra.sh help`)
 
 `bootstrap` (once) -> `deploy` -> `create-user <email> <first> <last> [group]`. `ENV` defaults to `dev`.
