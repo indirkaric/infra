@@ -1,0 +1,6 @@
+.tfdata/
+terraform/**/.terraform/
+terraform/**/.build/
+*.tfstate
+*.tfstate.backup
+generated/

@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# ./infra <command> runs infra.sh in this environment: the folder name is ENV (envs/<env>/).
+# ./infra deploy | status | logs identity | plan platform | promote dev | help
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ENV="$(basename "$here")" exec "$here/../../infra.sh" "$@"

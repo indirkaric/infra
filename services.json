@@ -1,0 +1,34 @@
+{
+  "identity": {
+    "port": 50001,
+    "public": true,
+    "cpu": 512,
+    "memory": 1024,
+    "spot": true,
+    "env": {}
+  },
+  "ui-service": {
+    "port": 50002,
+    "public": true,
+    "cpu": 512,
+    "memory": 1024,
+    "spot": true,
+    "env": {}
+  },
+  "profile": {
+    "port": 50003,
+    "public": true,
+    "cpu": 512,
+    "memory": 1024,
+    "spot": true,
+    "env": {}
+  },
+  "document": {
+    "port": 50004,
+    "public": true,
+    "cpu": 512,
+    "memory": 1024,
+    "spot": true,
+    "env": {}
+  }
+}
