@@ -1,4 +1,4 @@
-# Account-wide, shared by every environment (state key <project>/global.tfstate):
+# Account-wide, shared by every environment (state <project>-tfstate-<account>-global, key <project>/global.tfstate):
 # one ECR repository per project in services.json. An image is built once and the same tag can be
 # promoted from dev to prod. Environment stacks never create or delete repositories.
 

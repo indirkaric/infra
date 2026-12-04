@@ -2,17 +2,22 @@
 # AWS environments of the platform: build, deploy, add/remove a project, pause, destroy.
 # Run ./infra.sh help. ENV=<name> selects the environment (envs/<name>/, default dev), AWS_PROFILE the account.
 #
-# Terraform is split into stacks, each with its own state file in the state bucket:
-#   global                  terraform/stacks/global    <project>/global.tfstate               ECR (all envs)
-#   platform  (per env)     terraform/stacks/platform  <project>/<env>/platform.tfstate       VPC, ECS, Cognito, API, RDS, Mongo
-#   <service> (per env)     terraform/stacks/service   <project>/<env>/services/<svc>.tfstate one project
+# Terraform is split into stacks, each with its own state file. Every environment has its own state
+# bucket <project>-tfstate-<account>-<env>; account-wide stacks use <project>-tfstate-<account>-global:
+#   global                  terraform/stacks/global    [global] <project>/global.tfstate               ECR, budget (all envs)
+#   platform  (per env)     terraform/stacks/platform  [env]    <project>/<env>/platform.tfstate       VPC, ECS, Cognito, API, RDS, Mongo
+#   <service> (per env)     terraform/stacks/service   [env]    <project>/<env>/services/<svc>.tfstate one project
+#   scheduler (per env)     terraform/stacks/scheduler [env]    <project>/<env>/scheduler.tfstate      nightly / over-budget destroy
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECTS="$(cd "$ROOT/.." && pwd)"
 STACKS="$ROOT/terraform/stacks"
 ENV="${ENV:-dev}"
-export AWS_PROFILE="${AWS_PROFILE:-indirkaric}"
+# Unset: the local profile. Set to "" (CodeBuild): the credentials of the environment (task role).
+export AWS_PROFILE="${AWS_PROFILE-indirkaric}"
+[[ -n "$AWS_PROFILE" ]] || unset AWS_PROFILE
+PROFILE="${AWS_PROFILE:-}"
 REGION="${AWS_REGION:-eu-west-1}"
 PROJECT="factory"
 DOMAIN="indirkaric.eu"
@@ -28,8 +33,11 @@ die()  { printf '\033[1;31mERROR\033[0m %s\n' "$*" >&2; exit 1; }
 
 [[ "$ENV" =~ ^[a-z][a-z0-9]{1,9}$ ]] || die "ENV must be lowercase letters/digits (dev, prod, staging)"
 
-account() { aws sts get-caller-identity --query Account --output text; }
-state_bucket() { echo "${PROJECT}-tfstate-$(account)"; }
+ACCOUNT=""
+account() { [[ -n "$ACCOUNT" ]] || ACCOUNT="$(aws sts get-caller-identity --query Account --output text)"; echo "$ACCOUNT"; }
+global_bucket() { echo "${PROJECT}-tfstate-$(account)-global"; }
+env_bucket() { echo "${PROJECT}-tfstate-$(account)-$ENV"; }
+bucket_for() { [[ "$1" == global ]] && global_bucket || env_bucket; } # stack -> its state bucket
 
 # ---------------- json helpers ----------------
 
@@ -73,6 +81,8 @@ in_env() { [[ -f "$ENV_DIR/services/$1.json" ]]; }
 require_in_env() { in_env "$1" || die "$1 is not in '$ENV' (envs/$ENV/services/$1.json); ./infra.sh add-service $1"; }
 
 gen_env() {
+  # CodeBuild (scheduled destroy) has only infra/: it uses generated/ as uploaded
+  if [[ "${INFRA_NO_GEN:-}" == 1 ]]; then return 0; fi
   say "environment from application.yaml"
   python3 "$ROOT/scripts/gen_env.py" "$ROOT/services.json" "$PROJECTS" "$ROOT/generated"
 }
@@ -80,16 +90,18 @@ gen_env() {
 # ---------------- terraform per stack ----------------
 # stack: global | platform | <service>
 
-stack_dir() { case "$1" in global) echo "$STACKS/global" ;; platform) echo "$STACKS/platform" ;; *) echo "$STACKS/service" ;; esac; }
-stack_key() { case "$1" in global) echo "$PROJECT/global.tfstate" ;; platform) echo "$PROJECT/$ENV/platform.tfstate" ;; *) echo "$PROJECT/$ENV/services/$1.tfstate" ;; esac; }
+# global, platform and scheduler are reserved stack names, never project names
+stack_dir() { case "$1" in global|platform|scheduler) echo "$STACKS/$1" ;; *) echo "$STACKS/service" ;; esac; }
+stack_key() { case "$1" in global) echo "$PROJECT/global.tfstate" ;; platform|scheduler) echo "$PROJECT/$ENV/$1.tfstate" ;; *) echo "$PROJECT/$ENV/services/$1.tfstate" ;; esac; }
 stack_data() { case "$1" in global) echo "$ROOT/.tfdata/global" ;; *) echo "$ROOT/.tfdata/$ENV/$1" ;; esac; }
 
 stack_vars() { # stack -> -var arguments
-  local a=(-var="region=$REGION" -var="aws_profile=$AWS_PROFILE" -var="project=$PROJECT")
+  local a=(-var="region=$REGION" -var="aws_profile=$PROFILE" -var="project=$PROJECT")
   case "$1" in
     global) ;;
     platform) a+=(-var="env=$ENV") ;;
-    *) a+=(-var="env=$ENV" -var="service=$1" -var="state_bucket=$(state_bucket)") ;;
+    scheduler) a+=(-var="env=$ENV" -var="state_bucket=$(env_bucket)" -var="global_state_bucket=$(global_bucket)") ;;
+    *) a+=(-var="env=$ENV" -var="service=$1" -var="state_bucket=$(env_bucket)") ;;
   esac
   printf '%s\n' "${a[@]}"
 }
@@ -100,16 +112,14 @@ tf() { # stack terraform-args...
 }
 
 tf_init() { # stack
-  local stack="$1"
-  aws s3api head-bucket --bucket "$(state_bucket)" >/dev/null 2>&1 || die "no state bucket; run ./infra.sh bootstrap first"
+  local stack="$1" bucket; bucket="$(bucket_for "$stack")"
+  aws s3api head-bucket --bucket "$bucket" >/dev/null 2>&1 \
+    || die "no state bucket $bucket; run $([[ $stack == global ]] || echo "ENV=$ENV ")./infra.sh bootstrap first"
   mkdir -p "$(stack_data "$stack")"
-  tf "$stack" init -input=false -reconfigure \
-    -backend-config="bucket=$(state_bucket)" \
-    -backend-config="key=$(stack_key "$stack")" \
-    -backend-config="region=$REGION" \
-    -backend-config="profile=$AWS_PROFILE" \
-    -backend-config="use_lockfile=true" \
-    -backend-config="encrypt=true" >/dev/null
+  local cfg=(-backend-config="bucket=$bucket" -backend-config="key=$(stack_key "$stack")"
+    -backend-config="region=$REGION" -backend-config="use_lockfile=true" -backend-config="encrypt=true")
+  [[ -n "$PROFILE" ]] && cfg+=(-backend-config="profile=$PROFILE")
+  tf "$stack" init -input=false -reconfigure "${cfg[@]}" >/dev/null
 }
 
 tf_run() { # apply|plan|destroy stack [args...]
@@ -119,6 +129,11 @@ tf_run() { # apply|plan|destroy stack [args...]
   tf "$stack" "$action" -input=false "${vars[@]}" "$@"
 }
 
+has_state() { # stack -> true when its state file holds at least one resource
+  aws s3 cp "s3://$(bucket_for "$1")/$(stack_key "$1")" - 2>/dev/null \
+    | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("resources") else 1)' 2>/dev/null
+}
+
 out() { # stack name
   tf "$1" output -raw "$2" 2>/dev/null || true
 }
@@ -126,20 +141,22 @@ pout() { out platform "$1"; }
 
 # ---------------- commands ----------------
 
-cmd_bootstrap() {
-  say "account $(account), profile $AWS_PROFILE, region $REGION"
-  local b; b="$(state_bucket)"
-  if ! aws s3api head-bucket --bucket "$b" >/dev/null 2>&1; then
-    say "state bucket $b"
-    aws s3api create-bucket --bucket "$b" --region "$REGION" --create-bucket-configuration LocationConstraint="$REGION" >/dev/null
-    aws s3api put-bucket-versioning --bucket "$b" --versioning-configuration Status=Enabled
-    aws s3api put-public-access-block --bucket "$b" --public-access-block-configuration \
-      BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
-    aws s3api put-bucket-encryption --bucket "$b" --server-side-encryption-configuration \
-      '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}'
-  else
-    say "state bucket $b exists"
-  fi
+ensure_bucket() { # name
+  local b="$1"
+  if aws s3api head-bucket --bucket "$b" >/dev/null 2>&1; then say "state bucket $b exists"; return 0; fi
+  say "state bucket $b"
+  aws s3api create-bucket --bucket "$b" --region "$REGION" --create-bucket-configuration LocationConstraint="$REGION" >/dev/null
+  aws s3api put-bucket-versioning --bucket "$b" --versioning-configuration Status=Enabled
+  aws s3api put-public-access-block --bucket "$b" --public-access-block-configuration \
+    BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+  aws s3api put-bucket-encryption --bucket "$b" --server-side-encryption-configuration \
+    '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}'
+}
+
+cmd_bootstrap() { # once per account (global bucket, DNS) and once per environment (its state bucket)
+  say "account $(account), profile ${PROFILE:-<environment credentials>}, region $REGION, environment $ENV"
+  ensure_bucket "$(global_bucket)"
+  ensure_bucket "$(env_bucket)"
   # The hosted zone lives outside every environment: destroying one never changes the name servers.
   local zone
   zone="$(aws route53 list-hosted-zones-by-name --dns-name "$DOMAIN" --query "HostedZones[?Name=='$DOMAIN.'].Id | [0]" --output text)"
@@ -232,6 +249,7 @@ cmd_deploy() { # [svc...]  build + push + apply (global, platform, the projects)
   say "terraform apply $ENV/platform"
   tf_run apply platform -auto-approve
   apply_services "${targets[@]}"
+  sync_scheduler
   wait_stable "${targets[@]}"
   cmd_outputs
 }
@@ -252,12 +270,13 @@ cmd_promote() { # from-env [svc...]: run the image tags of another environment h
   gen_env
   tf_run apply platform -auto-approve
   apply_services "${targets[@]}"
+  sync_scheduler
   wait_stable "${targets[@]}"
 }
 
 stacks_for() { # [stack] -> list of stacks (default: global platform + every project)
   if [[ -n "${1:-}" && "$1" != all ]]; then
-    case "$1" in global|platform) ;; *) require_in_env "$1" ;; esac
+    case "$1" in global|platform|scheduler) ;; *) require_in_env "$1" ;; esac
     echo "$1"
   else
     echo "global platform $(env_services)"
@@ -271,8 +290,10 @@ cmd_apply() { # [global|platform|<svc>|all] [terraform args...]
   for s in $(stacks_for "$which"); do
     say "terraform apply $([[ $s == global ]] && echo global || echo "$ENV/$s")"
     tf_run apply "$s" "$@"
-    case "$s" in global|platform) ;; *) run_db_init "$s" ;; esac
+    case "$s" in global|platform|scheduler) ;; *) run_db_init "$s" ;; esac
   done
+  [[ "$which" == all || "$which" == platform ]] && sync_scheduler
+  return 0
 }
 
 cmd_plan() { # [global|platform|<svc>|all] [terraform args...]
@@ -331,6 +352,7 @@ cmd_remove_service() { # name: destroys this project's stack in this environment
   rm -f "$ENV_DIR/services/$name.json"
   say "terraform apply $ENV/platform (dashboard without $name)"
   tf_run apply platform -auto-approve >/dev/null
+  sync_scheduler
   say "$name removed from '$ENV' (still in services.json and its ECR repository for other environments)"
   warn "a Postgres database of $name stays in RDS until the environment is destroyed"
 }
@@ -344,13 +366,84 @@ cmd_destroy() {
   gen_env
   local s
   for s in $(env_services); do
-    say "terraform destroy $ENV/$s"
-    tf_run destroy "$s" -auto-approve
+    if has_state "$s"; then
+      say "terraform destroy $ENV/$s"
+      tf_run destroy "$s" -auto-approve
+    else
+      say "$ENV/$s: nothing deployed"
+    fi
     json_set "$ENV_DIR/services/$s.json" image_tag '""'
   done
-  say "terraform destroy $ENV/platform"
-  tf_run destroy platform -auto-approve
-  say "'$ENV' destroyed (envs/$ENV/ files, ECR images, state bucket and Route53 zone are kept)"
+  if has_state platform; then
+    say "terraform destroy $ENV/platform"
+    tf_run destroy platform -auto-approve
+  else
+    say "$ENV/platform: nothing deployed"
+  fi
+  say "'$ENV' destroyed (envs/$ENV/ files, ECR images, state buckets, Route53 zone and the scheduler are kept)"
+}
+
+# ---------------- scheduler: nightly destroy + destroy when over budget ----------------
+# envs/<env>/env.json "auto_destroy": {"enabled": true, "schedule": "cron(0 19 * * ? *)",
+#   "timezone": "Europe/Sarajevo", "on_budget": true}. A CodeBuild project runs
+#   ./infra.sh destroy -y from infra/ as uploaded to the env's state bucket (scheduler/infra.zip).
+
+scheduler_wanted() {
+  python3 -c 'import json,sys; a=json.load(open(sys.argv[1])).get("auto_destroy") or {}; sys.exit(0 if a.get("enabled") or a.get("on_budget") else 1)' "$ENV_FILE"
+}
+
+upload_source() { # infra/ without terraform caches -> s3://<env bucket>/scheduler/infra.zip
+  local zip; zip="$(mktemp --suffix=.zip)"
+  python3 - "$ROOT" "$zip" <<'PY'
+import os, sys, zipfile
+root, out = sys.argv[1], sys.argv[2]
+skip = {".tfdata", ".terraform", ".build", ".git", ".idea"}
+with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+    for d, dirs, files in os.walk(root):
+        dirs[:] = [x for x in dirs if x not in skip]
+        for f in files:
+            full = os.path.join(d, f)
+            info = zipfile.ZipInfo.from_file(full, os.path.relpath(full, root))
+            with open(full, "rb") as fh:
+                z.writestr(info, fh.read(), zipfile.ZIP_DEFLATED)  # keeps the exec bit of infra.sh
+PY
+  aws s3 cp "$zip" "s3://$(env_bucket)/scheduler/infra.zip" --only-show-errors
+  rm -f "$zip"
+}
+
+sync_scheduler() { # create/update or remove the scheduler stack of ENV after a config or deploy change
+  [[ "${INFRA_NO_GEN:-}" == 1 ]] && return 0 # inside CodeBuild
+  if scheduler_wanted; then
+    say "scheduler $ENV (auto destroy): upload infra/, terraform apply $ENV/scheduler"
+    upload_source
+    tf_run apply scheduler -auto-approve >/dev/null
+  elif has_state scheduler; then
+    say "terraform destroy $ENV/scheduler (auto_destroy off)"
+    tf_run destroy scheduler -auto-approve >/dev/null
+  fi
+}
+
+cmd_scheduler() { # on|off|run|status
+  ensure_env
+  local project="$PROJECT-$ENV-destroy"
+  case "${1:-status}" in
+    on)  json_set "$ENV_FILE" auto_destroy "$(python3 -c 'import json,sys; a=json.load(open(sys.argv[1])).get("auto_destroy") or {}; a["enabled"]=True; print(json.dumps(a))' "$ENV_FILE")"
+         sync_scheduler; cmd_scheduler status ;;
+    off) json_set "$ENV_FILE" auto_destroy "$(python3 -c 'import json,sys; a=json.load(open(sys.argv[1])).get("auto_destroy") or {}; a["enabled"]=False; print(json.dumps(a))' "$ENV_FILE")"
+         sync_scheduler; say "nightly destroy of '$ENV' is off (on_budget unchanged; envs/$ENV/env.json)" ;;
+    run) [[ "$ENV" != prod ]] || warn "this destroys PROD"
+         say "starting $project now (destroys '$ENV')"
+         aws codebuild start-build --project-name "$project" --query 'build.id' --output text ;;
+    status)
+         say "envs/$ENV/env.json auto_destroy: $(json_get "$ENV_FILE" auto_destroy)"
+         aws scheduler get-schedule --name "$project" --group-name default \
+           --query '[State,ScheduleExpression,ScheduleExpressionTimezone]' --output text 2>/dev/null \
+           || say "no schedule in AWS (./infra.sh scheduler on)"
+         local ids; ids="$(aws codebuild list-builds-for-project --project-name "$project" --max-items 5 --query 'ids' --output text 2>/dev/null | grep -v None || true)"
+         [[ -z "$ids" ]] || aws codebuild batch-get-builds --ids $ids \
+           --query 'builds[].[startTime,buildStatus,initiator]' --output table ;;
+    *) die "usage: scheduler on|off|run|status" ;;
+  esac
 }
 
 cmd_pause() {
@@ -469,7 +562,7 @@ Usage: [ENV=dev|prod|...] [AWS_PROFILE=indirkaric] ./infra.sh <command>     (ENV
    or: cd envs/<env> && ./infra <command>                                    (folder = ENV)
 
   envs                          environments and their projects (envs/<env>/services/*.json)
-  bootstrap                     state bucket + Route53 zone for $DOMAIN (once per account)
+  bootstrap                     state buckets (global + ENV) + Route53 zone for $DOMAIN (once per env)
   deploy [svc...]               build + push images, apply global, platform, projects, db-init
   promote <from-env> [svc...]   run <from-env>'s image tags in ENV (no rebuild), e.g. ENV=prod ./infra.sh promote dev
   apply | plan [global|platform|<svc>|all] [tf args]
@@ -478,7 +571,8 @@ Usage: [ENV=dev|prod|...] [AWS_PROFILE=indirkaric] ./infra.sh <command>     (ENV
                                 put ../<name> into ENV (and into services.json) and deploy it
   remove-service <name>         destroy that project's stack in ENV only
   pause | resume                scale ENV to 0 and stop RDS / bring it back
-  destroy [-y]                  delete ENV: every project stack, then platform (keeps ECR, state, DNS)
+  destroy [-y]                  delete ENV: every project stack, then platform (keeps ECR, state, DNS, scheduler)
+  scheduler on|off|run|status   nightly destroy of ENV (auto_destroy in env.json; also on budget overrun)
   status | outputs [stack]      ECS state / URLs, Cognito ids, buckets
   logs <svc|pre-token|api|ops> [15m] [-f]   CloudWatch logs in the terminal (-f follows)
   dashboard                     CloudWatch dashboard + Logs Insights links of ENV
@@ -500,6 +594,7 @@ case "$cmd" in
   add-service) cmd_add_service "$@" ;;
   remove-service) cmd_remove_service "$@" ;;
   destroy) cmd_destroy "$@" ;;
+  scheduler) cmd_scheduler "$@" ;;
   pause) cmd_pause ;;
   resume) cmd_resume ;;
   status) cmd_status ;;

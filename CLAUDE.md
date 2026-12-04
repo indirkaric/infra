@@ -34,18 +34,22 @@ domain `indirkaric.eu` (registrar Namecheap, DNS in Route53).
 ```
 infra/
   services.json                    catalog of projects (port, public, default cpu/memory/spot, env)
+  account.json                     account-wide: monthly budget (USD) and alert emails
   envs/<env>/infra                 ./infra <command> = infra.sh in this env (cd envs/prod && ./infra deploy)
   envs/<env>/env.json              environment settings (vpc_cidr, running, domain, CORS, RDS size, ...)
   envs/<env>/services/<svc>.json   project <svc> runs in <env>: image_tag + overrides (cpu, memory, count, env)
   generated/<svc>.json             scripts/gen_env.py: application.yaml -> env + SSM secrets + dbs/buckets
   terraform/modules/config         reads the files above (defaults for env.json live here)
   terraform/modules/service        one ECS service + Cloud Map + task role + logs
-  terraform/stacks/global          ECR repo per project, shared by all envs   -> factory/global.tfstate
+  terraform/stacks/global          ECR repo per project + monthly budget, shared by all envs
+                                                                              -> [global] factory/global.tfstate
   terraform/stacks/platform        VPC, ECS cluster, Cognito + Lambda, API, RDS, Mongo, psql task
-                                                                              -> factory/<env>/platform.tfstate
+                                                                              -> [env] factory/<env>/platform.tfstate
   terraform/stacks/service         one project in one env: ECS service, API route, SSM passwords,
                                    db-init task, S3 bucket; reads platform remote state
-                                                                              -> factory/<env>/services/<svc>.tfstate
+                                                                              -> [env] factory/<env>/services/<svc>.tfstate
+  terraform/stacks/scheduler       auto destroy of one env (CodeBuild + schedule + budget Lambda)
+                                                                              -> [env] factory/<env>/scheduler.tfstate
   lambda/pre-token/index.mjs       Cognito trigger
 ```
 
@@ -53,8 +57,22 @@ infra/
   New env: `ENV=staging ./infra.sh deploy` creates `envs/staging/` with every project; give it its own `vpc_cidr`.
 - A project is in an env exactly when `envs/<env>/services/<svc>.json` exists.
 - Images are built once into the shared ECR; `ENV=prod ./infra.sh promote dev` runs dev's tags in prod.
-- State bucket `factory-tfstate-<account>`, S3 lockfile; local terraform dirs in `.tfdata/<env>/<stack>`.
+- State buckets, one per environment: `[env]` = `factory-tfstate-<account>-<env>`, `[global]` =
+  `factory-tfstate-<account>-global` (ECR, budget). `ENV=<env> ./infra.sh bootstrap` creates both.
+  S3 lockfile; local terraform dirs in `.tfdata/<env>/<stack>`.
 - Apply order: global -> platform -> projects (identity first). Destroy: projects -> platform.
+
+## Cost guard: budget + auto destroy
+
+- `account.json`: monthly budget (default 20 USD, usage before Free plan credits). Emails at 50/80/100%
+  and at 100% forecast; at 100% actual it publishes to SNS `factory-budget-exceeded`.
+- `envs/<env>/env.json` `"auto_destroy": {"enabled", "schedule", "timezone", "on_budget"}`; dev:
+  every day `cron(0 19 * * ? *)` Europe/Sarajevo, and on budget overrun. Prod has none.
+- The scheduler stack (outside platform, so it survives) runs CodeBuild `factory-<env>-destroy`:
+  `./infra.sh destroy -y` on infra/ uploaded to `s3://<env bucket>/scheduler/infra.zip` by every
+  deploy/apply (generated/ as uploaded, `INFRA_NO_GEN=1`). Destroy skips stacks with empty state.
+- `./infra.sh scheduler on|off|run|status`; logs `/factory/<env>/scheduler`. Back up: `./infra.sh deploy`
+  (new Cognito pool and empty databases: `create-user` again).
 
 ## Monitoring (CloudWatch, per environment)
 
@@ -68,7 +86,7 @@ infra/
 
 ## Commands (`./infra.sh help`)
 
-`bootstrap` (once) -> `deploy` -> `create-user <email> <first> <last> [group]`. `ENV` defaults to `dev`.
+`bootstrap` (once per env) -> `deploy` -> `create-user <email> <first> <last> [group]`. `ENV` defaults to `dev`.
 `deploy <svc>` rebuilds one project; `add-service <name>` registers `../<name>` and puts it in ENV;
 `remove-service <name>` destroys its stack in ENV only; `plan|apply [global|platform|<svc>]`;
 `pause`/`resume` (0 tasks, RDS stopped); `destroy` (asks for the env name; `-y` skips: only with
@@ -85,7 +103,8 @@ the user's explicit yes); `envs` lists environments and their projects.
 
 ## Rules
 
-- Never `destroy`, `remove-service` or `pause` without the user's yes in chat.
+- Never `destroy`, `remove-service`, `pause` or `scheduler run` without the user's yes in chat.
+  Never turn on `auto_destroy` for prod.
 - Secrets only in SSM (`/factory/<env>/...`), never in services.json or envs/*.json.
 - A Postgres database belongs to one project (its SSM password lives in that project's stack).
 - A new env var: change the service's application.yaml (or `env` in services.json for every AWS env,
