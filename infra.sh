@@ -20,7 +20,7 @@ export AWS_PROFILE="${AWS_PROFILE-indirkaric}"
 PROFILE="${AWS_PROFILE:-}"
 REGION="${AWS_REGION:-eu-west-1}"
 PROJECT="factory"
-DOMAIN="indirkaric.eu"
+DOMAIN="indirkaric.site"
 ENV_DIR="$ROOT/envs/$ENV"
 ENV_FILE="$ENV_DIR/env.json"
 export TF_IN_AUTOMATION=1
@@ -170,7 +170,13 @@ cmd_bootstrap() { # once per account (global bucket, DNS) and once per environme
 }
 
 ecr_login() {
-  aws ecr get-login-password --region "$REGION" | docker login --username AWS --password-stdin "$(account).dkr.ecr.$REGION.amazonaws.com" >/dev/null
+  local registry; registry="$(account).dkr.ecr.$REGION.amazonaws.com"
+  # With "credHelpers": {"<registry>": "ecr-login"} in ~/.docker/config.json docker gets the token
+  # itself from AWS_PROFILE: no docker login, nothing stored in the credsStore (pass/GPG).
+  if grep -q "\"$registry\": *\"ecr-login\"" "${DOCKER_CONFIG:-$HOME/.docker}/config.json" 2>/dev/null; then
+    return 0
+  fi
+  aws ecr get-login-password --region "$REGION" | docker login --username AWS --password-stdin "$registry" >/dev/null
 }
 
 image_tag() { # svc

@@ -16,7 +16,7 @@ locals {
   defaults = {
     running              = true
     enable_custom_domain = false
-    domain_name          = "indirkaric.eu"
+    domain_name          = "indirkaric.site"
     vpc_cidr             = "10.20.0.0/16"
     az_suffixes          = ["a", "b"] # RDS needs subnets in two AZs
     rds_instance_class   = "db.t4g.micro"

@@ -160,12 +160,27 @@ resource "aws_service_discovery_private_dns_namespace" "this" {
   vpc  = aws_vpc.this.id
 }
 
-# database.factory.local -> RDS endpoint, so the jdbc url keeps the development alias
-resource "aws_route53_record" "database" {
-  count   = local.use_postgres ? 1 : 0
-  zone_id = aws_service_discovery_private_dns_namespace.this.hosted_zone
-  name    = "database.${local.namespace}"
-  type    = "CNAME"
-  ttl     = 60
-  records = [aws_db_instance.pg[0].address]
+# database.factory.local -> RDS endpoint, so the jdbc url keeps the development alias.
+# A Cloud Map service with a CNAME record: the namespace's hosted zone accepts no records of its own.
+resource "aws_service_discovery_service" "database" {
+  count = local.use_postgres ? 1 : 0
+  name  = "database"
+
+  dns_config {
+    namespace_id   = aws_service_discovery_private_dns_namespace.this.id
+    routing_policy = "WEIGHTED" # the only policy Cloud Map allows for CNAME records
+    dns_records {
+      type = "CNAME"
+      ttl  = 60
+    }
+  }
+}
+
+resource "aws_service_discovery_instance" "database" {
+  count       = local.use_postgres ? 1 : 0
+  instance_id = "rds"
+  service_id  = aws_service_discovery_service.database[0].id
+  attributes = {
+    AWS_INSTANCE_CNAME = aws_db_instance.pg[0].address
+  }
 }

@@ -1,8 +1,8 @@
 # infra
 
 AWS environment of the platform (Terraform + `infra.sh`). Not a service. Talk to the user in
-Bosnian; files in English. AWS profile `indirkaric` (account 384668480545), region `eu-west-1`,
-domain `indirkaric.eu` (registrar Namecheap, DNS in Route53).
+Bosnian; files in English. AWS profile `indirkaric` (account 961078368972), region `eu-west-1`,
+domain `indirkaric.site` (registrar Namecheap, DNS in Route53).
 
 ## Architecture (cheapest that still fits the platform)
 
@@ -53,7 +53,7 @@ infra/
   lambda/pre-token/index.mjs       Cognito trigger
 ```
 
-- Environments: `dev` (10.30.0.0/16, api-dev.indirkaric.eu) and `prod` (10.20.0.0/16, api.indirkaric.eu).
+- Environments: `dev` (10.30.0.0/16, api-dev.indirkaric.site) and `prod` (10.20.0.0/16, api.indirkaric.site).
   New env: `ENV=staging ./infra.sh deploy` creates `envs/staging/` with every project; give it its own `vpc_cidr`.
 - A project is in an env exactly when `envs/<env>/services/<svc>.json` exists.
 - Images are built once into the shared ECR; `ENV=prod ./infra.sh promote dev` runs dev's tags in prod.

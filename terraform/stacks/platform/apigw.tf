@@ -65,7 +65,7 @@ resource "aws_apigatewayv2_stage" "default" {
   }
 }
 
-# ---------------- custom domain api[-<env>].indirkaric.eu (enable_custom_domain = true) ----------------
+# ---------------- custom domain api[-<env>].indirkaric.site (enable_custom_domain = true) ----------------
 
 data "aws_route53_zone" "this" {
   count        = local.cfg.enable_custom_domain ? 1 : 0
