@@ -80,11 +80,11 @@ env_services() { # projects of this environment; identity first (the pre-token L
 in_env() { [[ -f "$ENV_DIR/services/$1.json" ]]; }
 require_in_env() { in_env "$1" || die "$1 is not in '$ENV' (envs/$ENV/services/$1.json); ./infra.sh add-service $1"; }
 
-gen_env() {
+gen_env() { # [svc]: only that project (CI has one service checkout; the other files are left as they are)
   # CodeBuild (scheduled destroy) has only infra/: it uses generated/ as uploaded
   if [[ "${INFRA_NO_GEN:-}" == 1 ]]; then return 0; fi
-  say "environment from application.yaml"
-  python3 "$ROOT/scripts/gen_env.py" "$ROOT/services.json" "$PROJECTS" "$ROOT/generated"
+  say "environment from application.yaml${1:+ ($1)}"
+  python3 "$ROOT/scripts/gen_env.py" "$ROOT/services.json" "$PROJECTS" "$ROOT/generated" ${1:+"$1"}
 }
 
 # ---------------- terraform per stack ----------------
@@ -189,6 +189,33 @@ image_tag() { # svc
   fi
 }
 
+# The deployed tag of a project lives in SSM /<project>/<env>/image-tag/<svc>: a CI deploy cannot commit
+# envs/<env>/services/<svc>.json, so the json is only a local copy, refreshed before every apply.
+tag_param() { echo "/$PROJECT/${2:-$ENV}/image-tag/$1"; } # svc [env]
+get_tag() { # svc [env] -> SSM value, else the env json
+  local env="${2:-$ENV}" v
+  v="$(aws ssm get-parameter --name "$(tag_param "$1" "$env")" --query Parameter.Value --output text 2>/dev/null || true)"
+  [[ -n "$v" && "$v" != None ]] || v="$(json_get "$ROOT/envs/$env/services/$1.json" image_tag 2>/dev/null || true)"
+  echo "$v"
+}
+set_tag() { # svc tag ("" removes it)
+  json_set "$ENV_DIR/services/$1.json" image_tag "\"$2\""
+  if [[ -n "$2" ]]; then
+    aws ssm put-parameter --name "$(tag_param "$1")" --type String --overwrite --value "$2" >/dev/null
+  else
+    aws ssm delete-parameter --name "$(tag_param "$1")" >/dev/null 2>&1 || true
+  fi
+}
+pull_tags() { # svc... : SSM -> env json, so terraform never applies a stale tag
+  local s v
+  for s in "$@"; do
+    in_env "$s" || continue
+    v="$(aws ssm get-parameter --name "$(tag_param "$s")" --query Parameter.Value --output text 2>/dev/null || true)"
+    [[ -n "$v" && "$v" != None ]] && json_set "$ENV_DIR/services/$s.json" image_tag "\"$v\""
+  done
+  return 0
+}
+
 build_push() { # svc...  (ECR is shared: the tag is recorded only in this environment)
   ecr_login
   local svc repo tag
@@ -199,7 +226,7 @@ build_push() { # svc...  (ECR is shared: the tag is recorded only in this enviro
     say "build $svc:$tag"
     docker build --platform linux/amd64 --build-arg GIT_SHA="$tag" -t "$repo:$tag" "$PROJECTS/$svc"
     docker push "$repo:$tag" >/dev/null
-    json_set "$ENV_DIR/services/$svc.json" image_tag "\"$tag\""
+    set_tag "$svc" "$tag"
   done
 }
 
@@ -260,6 +287,32 @@ cmd_deploy() { # [svc...]  build + push + apply (global, platform, the projects)
   cmd_outputs
 }
 
+cmd_ci_deploy() { # svc [checkout dir]: one project from CI (GitHub Actions, OIDC role)
+  # Builds ../<svc> (or the given checkout, whose folder must be named <svc>), pushes <sha7>, records the
+  # tag in SSM and applies only that project's stack + db-init. Never global, platform or the scheduler:
+  # those stay laptop-only. An environment that is down (destroyed, paused) is skipped, not an error.
+  local svc="${1:-}" dir="${2:-}"
+  [[ -n "$svc" ]] || die "usage: ci-deploy <svc> [path to its checkout]"
+  [[ -f "$ENV_FILE" ]] || die "no environment '$ENV' (envs/$ENV/env.json)"
+  if [[ -n "$dir" ]]; then
+    [[ "$(basename "$dir")" == "$svc" ]] || die "the checkout folder must be named $svc ($dir)"
+    PROJECTS="$(cd "$(dirname "$dir")" && pwd)"
+  fi
+  require_in_env "$svc"
+  if [[ "$(json_get "$ENV_FILE" running)" == "false" ]] || ! has_state platform; then
+    say "SKIP: '$ENV' is down (no platform or paused); nothing deployed"
+    return 0
+  fi
+  gen_env "$svc"
+  pull_tags $(env_services)
+  build_push "$svc"
+  apply_services "$svc"
+  say "waiting for ECS service $svc"
+  aws ecs wait services-stable --cluster "$(pout cluster)" --services "$svc" \
+    || die "$svc did not become stable; ./infra.sh logs $svc"
+  say "$svc $(get_tag "$svc") is running in '$ENV': $(pout api_url)/$svc/actuator/health"
+}
+
 cmd_promote() { # from-env [svc...]: run the image tags of another environment here, no rebuild
   local from="${1:-}"; shift || true
   [[ -n "$from" && -d "$ROOT/envs/$from" ]] || die "usage: promote <from-env> [svc...]  (e.g. ENV=prod ./infra.sh promote dev)"
@@ -268,10 +321,10 @@ cmd_promote() { # from-env [svc...]: run the image tags of another environment h
   [[ ${#targets[@]} -gt 0 ]] || read -ra targets <<< "$(env_services)"
   for s in "${targets[@]}"; do
     require_in_env "$s"
-    tag="$(json_get "$ROOT/envs/$from/services/$s.json" image_tag 2>/dev/null || true)"
+    tag="$(get_tag "$s" "$from")"
     [[ -n "$tag" ]] || die "$s has no image_tag in $from"
     say "$s: $from -> $ENV ($tag)"
-    json_set "$ENV_DIR/services/$s.json" image_tag "\"$tag\""
+    set_tag "$s" "$tag"
   done
   gen_env
   tf_run apply platform -auto-approve
@@ -292,6 +345,7 @@ stacks_for() { # [stack] -> list of stacks (default: global platform + every pro
 cmd_apply() { # [global|platform|<svc>|all] [terraform args...]
   local which="${1:-all}"; shift || true
   ensure_env; gen_env
+  pull_tags $(env_services)
   local s
   for s in $(stacks_for "$which"); do
     say "terraform apply $([[ $s == global ]] && echo global || echo "$ENV/$s")"
@@ -305,6 +359,7 @@ cmd_apply() { # [global|platform|<svc>|all] [terraform args...]
 cmd_plan() { # [global|platform|<svc>|all] [terraform args...]
   local which="${1:-all}"; shift || true
   ensure_env; gen_env
+  pull_tags $(env_services)
   local s
   for s in $(stacks_for "$which"); do
     say "terraform plan $([[ $s == global ]] && echo global || echo "$ENV/$s")"
@@ -355,6 +410,7 @@ cmd_remove_service() { # name: destroys this project's stack in this environment
   gen_env
   say "terraform destroy $ENV/$name (ECS service, route, bucket, SSM secrets)"
   tf_run destroy "$name" -auto-approve
+  set_tag "$name" ""
   rm -f "$ENV_DIR/services/$name.json"
   say "terraform apply $ENV/platform (dashboard without $name)"
   tf_run apply platform -auto-approve >/dev/null
@@ -378,7 +434,7 @@ cmd_destroy() {
     else
       say "$ENV/$s: nothing deployed"
     fi
-    json_set "$ENV_DIR/services/$s.json" image_tag '""'
+    set_tag "$s" ""
   done
   if has_state platform; then
     say "terraform destroy $ENV/platform"
@@ -570,6 +626,7 @@ Usage: [ENV=dev|prod|...] [AWS_PROFILE=indirkaric] ./infra.sh <command>     (ENV
   envs                          environments and their projects (envs/<env>/services/*.json)
   bootstrap                     state buckets (global + ENV) + Route53 zone for $DOMAIN (once per env)
   deploy [svc...]               build + push images, apply global, platform, projects, db-init
+  ci-deploy <svc> [checkout]    GitHub Actions: build + push one project, apply only its stack (SKIP when ENV is down)
   promote <from-env> [svc...]   run <from-env>'s image tags in ENV (no rebuild), e.g. ENV=prod ./infra.sh promote dev
   apply | plan [global|platform|<svc>|all] [tf args]
                                 terraform only, one stack or all of ENV (config changes, no build)
@@ -594,6 +651,7 @@ case "$cmd" in
   envs) cmd_envs ;;
   bootstrap) cmd_bootstrap "$@" ;;
   deploy) cmd_deploy "$@" ;;
+  ci-deploy) cmd_ci_deploy "$@" ;;
   promote) cmd_promote "$@" ;;
   apply) cmd_apply "$@" ;;
   plan) cmd_plan "$@" ;;

@@ -16,7 +16,8 @@ Development-only values are rewritten to tokens Terraform fills in:
   storage.bucket / *.bucket        -> {{S3_BUCKET}}  (the service's own bucket)
 
 Output: <out>/<service>.json = {"env", "secrets", "postgres", "mongo", "s3"}.
-Usage: gen_env.py <services.json> <projects dir> <out dir>
+Usage: gen_env.py <services.json> <projects dir> <out dir> [service]
+  (with a service: only that one, other files untouched - CI has a single checkout)
 """
 import json
 import re
@@ -127,8 +128,11 @@ def process(svc, data):
 def main():
     services_file, projects, out_dir = (Path(a) for a in sys.argv[1:4])
     services = json.loads(services_file.read_text())
+    only = sys.argv[4] if len(sys.argv) > 4 else None
+    if only and only not in services:
+        sys.exit(f"{only}: not in {services_file}")
     out_dir.mkdir(parents=True, exist_ok=True)
-    for svc in services:
+    for svc in ([only] if only else services):
         res = projects / svc / "src/main/resources"
         yml = next((p for p in (res / "application.yaml", res / "application.yml") if p.exists()), None)
         if yml is None:
@@ -141,6 +145,8 @@ def main():
         target.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
         print(f"{svc}: {len(result['env'])} env, {len(result['secrets'])} secrets, "
               f"postgres={[d['db'] for d in result['postgres']]} mongo={result['mongo']} s3={result['s3']}")
+    if only:
+        return
     # drop files of removed services
     for f in out_dir.glob("*.json"):
         if f.stem not in services:

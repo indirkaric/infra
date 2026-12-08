@@ -62,6 +62,17 @@ infra/
   S3 lockfile; local terraform dirs in `.tfdata/<env>/<stack>`.
 - Apply order: global -> platform -> projects (identity first). Destroy: projects -> platform.
 
+## CI deploy (GitHub Actions)
+
+- Service repos call `.github/workflows/deploy-service.yml` (reusable, this repo is public: no secrets
+  here). OIDC role `factory-github-deploy` (`stacks/global/github.tf`) trusts
+  `repo:<owner>/<svc>:environment:<env>` for every project x `envs/<env>/`.
+- `./infra.sh ci-deploy <svc> [checkout]`: build + push, SSM tag, apply that project + db-init, wait
+  stable. No global/platform/scheduler apply. Env down -> `SKIP`, exit 0.
+- Image tag source of truth: SSM `/factory/<env>/image-tag/<svc>` (`set_tag`/`pull_tags`); the json
+  `image_tag` is a local copy. `gen_env.py ... <svc>` generates one project only (CI); the config
+  module gives `null` for a missing `generated/<svc>.json` and the platform stack fails on it.
+
 ## Cost guard: budget + auto destroy
 
 - `account.json`: monthly budget (default 20 USD, usage before Free plan credits). Emails at 50/80/100%
@@ -87,7 +98,7 @@ infra/
 ## Commands (`./infra.sh help`)
 
 `bootstrap` (once per env) -> `deploy` -> `create-user <email> <first> <last> [group]`. `ENV` defaults to `dev`.
-`deploy <svc>` rebuilds one project; `add-service <name>` registers `../<name>` and puts it in ENV;
+`deploy <svc>` rebuilds one project; `ci-deploy <svc>` is the GitHub Actions variant; `add-service <name>` registers `../<name>` and puts it in ENV;
 `remove-service <name>` destroys its stack in ENV only; `plan|apply [global|platform|<svc>]`;
 `pause`/`resume` (0 tasks, RDS stopped); `destroy` (asks for the env name; `-y` skips: only with
 the user's explicit yes); `envs` lists environments and their projects.

@@ -109,6 +109,31 @@ Users and tokens:
 
 Commit the changed `services.json` and `envs/<env>/services/<name>.json`.
 
+## Deploy from GitHub Actions
+
+Every service repo has `.github/workflows/deploy.yml`, which calls this repo's reusable
+`.github/workflows/deploy-service.yml`: dev after `ci` passes on `main`, prod by a manual run.
+It assumes the IAM role `factory-github-deploy` through GitHub OIDC (no access keys) and runs
+
+```bash
+ENV=dev AWS_PROFILE= ./infra.sh ci-deploy <svc> <path to the service checkout>
+```
+
+`ci-deploy` builds and pushes `factory/<svc>:<sha7>`, applies only that project's stack + db-init and
+waits until ECS is stable. It never applies global, platform or the scheduler, and it ends with
+`SKIP` (green) when the environment is destroyed or paused.
+
+The deployed tag lives in SSM `/factory/<env>/image-tag/<svc>`; `apply`, `plan`, `deploy` and
+`promote` read it first, so a laptop apply never rolls back a CI deploy (`envs/*/services/*.json`
+`image_tag` is only a local copy).
+
+One-time setup:
+1. `./infra.sh apply global`, then `./infra.sh outputs global` -> `github_deploy_role_arn`.
+2. In each service repo (Settings): variable `AWS_DEPLOY_ROLE_ARN` = that ARN; environments `dev` and
+   `prod` (named like `envs/<env>/`), each with deployment branch `main`; `prod` with a required reviewer.
+3. A new service is trusted after `add-service` + `./infra.sh apply global` (repo `<owner>/<svc>`,
+   or `"repo"` in `services.json`). A new environment: `apply global` again.
+
 ## Configuration changes
 
 - New environment variable: put it in the service's `application.yaml`; for AWS only, use `env` in

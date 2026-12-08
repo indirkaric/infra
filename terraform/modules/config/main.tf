@@ -51,7 +51,9 @@ locals {
     )
   }
 
-  generated = { for s, _ in local.services : s => jsondecode(file("${local.infra_dir}/generated/${s}.json")) }
+  # null when generated/<svc>.json is missing (CI generates only the project it deploys); the platform
+  # stack reads every project's file, so it fails on null instead of dropping RDS or Mongo
+  generated = { for s, _ in local.services : s => try(jsondecode(file("${local.infra_dir}/generated/${s}.json")), null) }
 }
 
 output "infra_dir" {
