@@ -1,0 +1,77 @@
+name: deploy-service
+
+# Reusable: every service repo's `deploy` workflow calls this one
+#   uses: indirkaric/infra/.github/workflows/deploy-service.yml@main
+# It checks out the service next to infra/ (the layout infra.sh expects), assumes the OIDC role
+# factory-github-deploy (terraform/stacks/global/github.tf) and runs ./infra.sh ci-deploy.
+# This repo is public: nothing secret here; the role ARN comes from the caller's repo variable.
+on:
+  workflow_call:
+    inputs:
+      service:
+        description: Project name (key in services.json)
+        type: string
+        required: true
+      env:
+        description: AWS environment (envs/<env>/) = GitHub environment of the caller repo
+        type: string
+        default: dev
+      ref:
+        description: "Commit of the service to deploy (default: the caller's commit)"
+        type: string
+        default: ""
+      role-arn:
+        description: IAM role to assume (output github_deploy_role_arn of ./infra.sh apply global)
+        type: string
+        required: true
+      infra-ref:
+        description: Branch or commit of this repo to deploy with
+        type: string
+        default: main
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    # the token's subject becomes repo:<owner>/<svc>:environment:<env>; "prod" waits for its reviewer
+    environment: ${{ inputs.env }}
+    concurrency:
+      group: deploy-${{ inputs.env }}-${{ inputs.service }}
+      cancel-in-progress: false
+    timeout-minutes: 45
+    steps:
+      - name: Service checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          path: ${{ inputs.service }}
+
+      - name: Infra checkout
+        uses: actions/checkout@v4
+        with:
+          repository: indirkaric/infra
+          ref: ${{ inputs.infra-ref }}
+          path: infra
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.17.2"
+          terraform_wrapper: false
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ inputs.role-arn }}
+          role-session-name: deploy-${{ inputs.service }}-${{ inputs.env }}
+          aws-region: eu-west-1
+
+      - name: Deploy
+        env:
+          ENV: ${{ inputs.env }}
+          AWS_PROFILE: ""
+          DOCKER_BUILDKIT: "1"
+        run: ./infra/infra.sh ci-deploy "${{ inputs.service }}" "$GITHUB_WORKSPACE/${{ inputs.service }}"
