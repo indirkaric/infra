@@ -12,13 +12,24 @@ variable "github_owner" {
   default = "indirkaric"
 }
 
+variable "github_owner_id" {
+  description = "Numeric id of the owner (gh api users/<owner> -q .id), part of GitHub's immutable OIDC subject"
+  type        = string
+  default     = "63605171"
+}
+
 locals {
   github_repos = sort([for s, c in local.catalog : try(c.repo, "${var.github_owner}/${s}")])
-  # the deploy job always runs in a GitHub environment named like the AWS env (envs/<env>/), so the
-  # token's subject is repo:<owner>/<svc>:environment:<env>; protect them in each repo (prod: reviewer)
+  # the deploy job always runs in a GitHub environment named like the AWS env (envs/<env>/). The token's
+  # subject is either repo:<owner>/<repo>:environment:<env> or, for repos with GitHub's immutable
+  # subject (the default for new repos), repo:<owner>@<owner id>/<repo>@<repo id>:environment:<env>;
+  # the owner id is pinned, the repo id matched by * (StringLike)
   github_envs = sort(distinct([for f in fileset("${path.module}/../../../envs", "*/env.json") : dirname(f)]))
   github_subjects = flatten([for r in local.github_repos : [
-    for e in local.github_envs : "repo:${r}:environment:${e}"
+    for e in local.github_envs : [
+      "repo:${r}:environment:${e}",
+      "repo:${split("/", r)[0]}@${var.github_owner_id}/${split("/", r)[1]}@*:environment:${e}",
+    ]
   ]])
   account_id = data.aws_caller_identity.current.account_id
   arn_prefix = "arn:aws"
@@ -42,7 +53,7 @@ data "aws_iam_policy_document" "github_assume" {
       values   = ["sts.amazonaws.com"]
     }
     condition {
-      test     = "StringEquals"
+      test     = "StringLike"
       variable = "token.actions.githubusercontent.com:sub"
       values   = local.github_subjects
     }
