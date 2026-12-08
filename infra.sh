@@ -308,6 +308,7 @@ cmd_ci_deploy() { # svc [checkout dir]: one project from CI (GitHub Actions, OID
   build_push "$svc"
   apply_services "$svc"
   say "waiting for ECS service $svc"
+  tf_init platform # pout reads the platform outputs; db-init (which also inits it) only runs for Postgres projects
   aws ecs wait services-stable --cluster "$(pout cluster)" --services "$svc" \
     || die "$svc did not become stable; ./infra.sh logs $svc"
   say "$svc $(get_tag "$svc") is running in '$ENV': $(pout api_url)/$svc/actuator/health"
